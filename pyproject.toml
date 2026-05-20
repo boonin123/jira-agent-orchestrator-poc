@@ -1,0 +1,24 @@
+[project]
+name = "jira-agent-orchestrator-mock"
+version = "0.1.0"
+description = "JIRA-driven multi-agent orchestrator (mock)"
+requires-python = ">=3.11"
+dependencies = [
+    "jira==3.10.5",
+    "python-dotenv>=1.0.1",
+    "anthropic>=0.40.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "responses>=0.25",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
