@@ -8,11 +8,39 @@ import time
 import uuid
 from pathlib import Path
 
-from anthropic import Anthropic
+from anthropic import Anthropic, APIStatusError, RateLimitError
 from dotenv import load_dotenv
 
 from src.agents import AgentRoster, create_specialists
 from src.jira_client import fetch_epic_scope
+
+
+def _retry(fn, *args, max_attempts: int = 6, base_delay: float = 4.0, **kwargs):
+    """Call `fn(*args, **kwargs)` with exponential backoff on 429s.
+
+    Tier 1 caps at ~5 req/min, so a brief sleep usually clears the window.
+    Delay grows 4s, 8s, 16s, 32s, 64s, 128s (capped); ~4 min worst case.
+    """
+    attempt = 0
+    while True:
+        try:
+            return fn(*args, **kwargs)
+        except (RateLimitError, APIStatusError) as exc:
+            status = getattr(exc, "status_code", None)
+            if status != 429 and not isinstance(exc, RateLimitError):
+                raise
+            attempt += 1
+            if attempt >= max_attempts:
+                raise
+            delay = min(base_delay * (2 ** (attempt - 1)), 128.0)
+            retry_after = None
+            try:
+                retry_after = float(exc.response.headers.get("retry-after"))  # type: ignore[union-attr]
+            except (AttributeError, TypeError, ValueError):
+                pass
+            wait = max(delay, retry_after or 0)
+            print(f"[orchestrator] 429 (attempt {attempt}/{max_attempts}) — sleeping {wait:.0f}s", file=sys.stderr)
+            time.sleep(wait)
 
 
 def _repo_root() -> Path:
@@ -66,7 +94,7 @@ def run(epic_key: str, run_id: str | None = None) -> Path:
     client = Anthropic()
 
     # 3. Provision a fresh environment.
-    env = client.beta.environments.create(name=f"jira-orch-{run_id}")
+    env = _retry(client.beta.environments.create, name=f"jira-orch-{run_id}")
     _log(events_path, {"phase": "environment_created", "id": env.id})
     print(f"[orchestrator] environment id={env.id}", file=sys.stderr)
 
@@ -76,11 +104,12 @@ def run(epic_key: str, run_id: str | None = None) -> Path:
 
     # 5. Upload SCOPE.md so the agents can mount it into /workspace.
     import io
-    scope_file = client.beta.files.upload(file=("SCOPE.md", io.BytesIO(scope_md.encode())))
+    scope_file = _retry(client.beta.files.upload, file=("SCOPE.md", io.BytesIO(scope_md.encode())))
     _log(events_path, {"phase": "scope_uploaded", "file_id": scope_file.id})
 
     # 6. Open a session against the coordinator + mounted SCOPE.md.
-    session = client.beta.sessions.create(
+    session = _retry(
+        client.beta.sessions.create,
         agent={"type": "agent", "id": roster.coordinator_id},
         environment_id=env.id,
         title=f"orchestrate {epic_key}",
@@ -93,7 +122,8 @@ def run(epic_key: str, run_id: str | None = None) -> Path:
     _log(events_path, {"phase": "session_created", "id": session.id})
 
     # 6. Kick off and stream events.
-    client.beta.sessions.events.send(
+    _retry(
+        client.beta.sessions.events.send,
         session.id,
         events=[{
             "type": "user.message",

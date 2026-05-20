@@ -8,7 +8,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from anthropic import Anthropic
+from anthropic import Anthropic, APIStatusError, RateLimitError
+
+import sys
+import time
+
+
+def _retry(fn, *args, max_attempts: int = 6, base_delay: float = 4.0, **kwargs):
+    attempt = 0
+    while True:
+        try:
+            return fn(*args, **kwargs)
+        except (RateLimitError, APIStatusError) as exc:
+            status = getattr(exc, "status_code", None)
+            if status != 429 and not isinstance(exc, RateLimitError):
+                raise
+            attempt += 1
+            if attempt >= max_attempts:
+                raise
+            delay = min(base_delay * (2 ** (attempt - 1)), 128.0)
+            print(f"[agents] 429 (attempt {attempt}/{max_attempts}) — sleeping {delay:.0f}s", file=sys.stderr)
+            time.sleep(delay)
 
 OPUS = "claude-opus-4-7"
 HAIKU = "claude-haiku-4-5-20251001"
@@ -154,7 +174,8 @@ class AgentRoster:
 
 
 def _create(client: Anthropic, name: str, system: str, model: str) -> str:
-    agent = client.beta.agents.create(
+    agent = _retry(
+        client.beta.agents.create,
         model=model,
         name=name,
         system=system,
@@ -169,7 +190,8 @@ def create_specialists(client: Anthropic) -> AgentRoster:
     ui = _create(client, "ui-coder", UI_CODER_PROMPT, HAIKU)
     reviewer = _create(client, "reviewer", REVIEWER_PROMPT, OPUS)
     deployer = _create(client, "deployer", DEPLOYER_PROMPT, HAIKU)
-    coordinator = client.beta.agents.create(
+    coordinator = _retry(
+        client.beta.agents.create,
         model=HAIKU,
         name="orchestrator",
         system=COORDINATOR_PROMPT,
